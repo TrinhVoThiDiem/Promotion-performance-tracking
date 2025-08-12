@@ -1,0 +1,152 @@
+config {
+type: "table",
+schema: "ct_xe",
+description: "Record daily revenue by orders made by categories within veh",
+tags : ["veh, seller, promotion,AA"],
+bigquery: {
+    labels : {
+        "workgroup": labels.workgroup("veh"), 
+        "owner": labels.email("trinh.vothidiem@chotot.vn"),
+        },
+    }
+}
+
+with -- ad_source
+free_service as (
+    SELECT
+    account_id,
+    camp_name,legal_code,start_date,end_date,camp_type,campaign_id,
+    SAFE_CAST(REGEXP_EXTRACT(item, r'"adid":\s?(\d+)') AS INT64) AS ad_id,
+    SAFE_CAST(REGEXP_EXTRACT(item, r'"orderid":\s?(\d+)') AS INT64) AS order_id,
+    DATE(TIMESTAMP(REGEXP_EXTRACT(item, r'"\$date":"([^"]+)"'))) AS date_redeem
+    FROM (
+        SELECT account_id, item,camp_name,legal_code,start_date,end_date,camp_type,campaign_id
+        FROM (SELECT account_id, redeems_successful,name camp_name,legal_code,start_date,end_date, type camp_type,campaign_id
+        FROM ${ref("chotot_free_premium_service","raw__free_premium_service__redeems")} a 
+        left join ${ref("chotot_free_premium_service","raw__free_premium_service__campaigns")} b 
+        on a.campaign_id = b._id
+        where lower(b.name) like '%veh%'),
+        UNNEST(SPLIT(REGEXP_REPLACE(redeems_successful, r'^\[|\]$', ''), '},')) AS raw_item,
+        UNNEST([CONCAT(raw_item, IF(ENDS_WITH(raw_item, '}'), '', '}'))]) AS item
+    )
+    WHERE SAFE_CAST(REGEXP_EXTRACT(item, r'"adid":\s?(\d+)') AS INT64) IS NOT NULL
+),
+
+all_AA as
+    (
+        select distinct 
+        date(first_approved_time) AA_date,category, account_id,ad_id,concat('https://www.chotot.com/',list_id,'.htm') link,
+        case
+            when category = 2010 then (select max(value_name) from unnest(params) where name = 'carbrand')
+            when category = 2020 then (select max(value_name) from unnest(params) where name = 'motorbikebrand')
+            when category = 2050 then (select max(value_name) from unnest(params) where name = 'truckbrand')
+            when category = 2060 then (select max(value_name) from unnest(params) where name = 'bicyclebrand')
+            when category = 2090 then (select max(value_name) from unnest(params) where name = 'evehiclebrand')
+            end brand,
+        case
+            when category = 2010 then (select max(value_name) from unnest(params) where name = 'carmodel')
+            when category = 2020 then (select max(value_name) from unnest(params) where name = 'motorbikemodel')
+            end model,
+        from ${ref("chotot_data","ad")} 
+        where 1=1
+        and category between 2000 and 2999
+        and dwh_update_time >= '2025-01-01'
+        -- and first_approved_time >= '2025-06-01'
+        group by all
+
+    ),
+final_data_adopt as
+    (
+        select distinct
+        t1.*,
+        camp_name,
+        concat(case when category =2010 then 'CAR_' when category =2020 then 'MC_' else 'OTHER_' end,legal_code) camp_detail,
+        camp_type,
+        min(start_date) over (partition by legal_code) start_date,
+        max(end_date) over (partition by legal_code) end_date,
+        campaign_id,
+        date_redeem,
+        case when AA_date >= date_redeem then 1 else 0 end as is_newad
+        from all_AA t1
+        left join free_service t2
+        on t1.ad_id = t2.ad_id
+        where t2.ad_id is not null
+    ),
+final_mapping as
+    (
+        select distinct
+            t1.*,
+            t2.phone_number contact_phone,
+            coalesce(t4.name,t2.full_name) name,
+            coalesce(t4.phone,t2.phone_number) main_phone,
+            ifnull(t5.area,'Private') area,
+            ifnull(t5.team,'Private') team,
+            ifnull(t5.seller_group,'Private') seller_group,
+            ifnull(t5.New_AM,'Private' ) New_AM,
+        from final_data_adopt t1
+        left join `chotot_account.accounts` t2
+            on t1.account_id = t2.account_id
+        left join
+            (
+                select distinct phone,accountid from `ct_crm.contact`
+                where 1=1 and recordtypeid = 'VEH' and isdeleted = false
+            ) t3
+            on t2.phone_number = t3.phone
+        left join
+            (
+                select distinct phone,id,name from `ct_crm.account`
+                where 1=1 and recordtypeid = 'VEH' and isdeleted = false
+            ) t4
+            on t3.accountid = t4.id
+        left join
+            (
+                select distinct main_phone, area,team,seller_group,New_AM from
+                (
+                    select distinct
+                    update_date,main_phone,area,team,seller_group,New_AM,
+                    row_number() over (partition by main_phone order by update_date desc) rn
+                    from `chotot-dwh.ct_xe.fact__veh_commercial_allocate_account`
+                    where 1=1
+                )
+            where rn = 1
+            ) t5
+            on coalesce(t4.phone,t2.phone_number) = t5.main_phone
+    ),
+efflectiveness as
+    (
+        select distinct date,ad_id,lead_count,adview_count from `chotot_data.ad_daily`
+        where date >= '2025-01-01'
+        and category between 2000 and 2999
+    ),
+map_effectiveness as
+    (
+        select
+        t1.*,
+        sum(case when date between date_redeem and date_redeem+6 then adview_count end) adview_in_7,
+        sum(case when date between date_redeem and date_redeem+6 then lead_count end) lead_in_7,
+
+        from final_mapping t1
+        left join efflectiveness t2
+        using (ad_id)
+        group by all
+    ),
+spending as
+(
+select date,ad_id,sum(net_spending) spending
+from ${ref("ct_xe","dashboard__veh_revenue_daily")}
+where 1=1
+and date >= '2025-01-01'
+group by all
+),
+map_spending as
+(
+select distinct
+t1.*,
+sum(case when date between date_redeem and date_redeem+6 then spending end) spend_in_7,
+from map_effectiveness t1
+left join spending t2
+using (ad_id)
+group by all
+)
+
+select * from map_spending
